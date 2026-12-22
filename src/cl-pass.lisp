@@ -9,17 +9,11 @@
 (defparameter +known-digests+
   (list :pbkdf2-sha1 :pbkdf2-sha256 :pbkdf2-sha512))
 
-(defparameter *package-random-state* nil
-  "Holds the random state used for generation of random numbers.")
-
 (defun salt (&optional (size 16))
   "Generate a salt of a given size."
-  (unless *package-random-state*
-    (setf *package-random-state* (make-random-state t)))
-  (let* ((*random-state* (make-random-state *package-random-state*))
-         (salt (ironclad:make-random-salt size)))
-    (setf *package-random-state* (make-random-state nil))
-    salt))
+  ;; Ironclad reads the operating system's random numbers, so this needs no
+  ;; random state of its own, and threads can call it at the same time.
+  (ironclad:make-random-salt size))
 
 (defun pbkdf2 (password salt digest iterations)
   (ironclad:pbkdf2-hash-password-to-combined-string password
@@ -59,26 +53,38 @@
 
 (defun parse-password-hash (password-hash)
   "Parse a combined string into a list containing the digest; and the number of
-iterations, salt and algorithm used to produce it."
+iterations, salt and algorithm used to produce it. Return NIL if it isn't such a
+string."
   (let* ((split (split-sequence:split-sequence #\$ password-hash))
          (function (first split))
-         (digest (first
-                  (split-sequence:split-sequence #\: (second split)))))
-    (list :digest (intern (string-upcase (concatenate 'string function "-" digest))
-                          :keyword)
-          :iterations (parse-integer
-                       (second (split-sequence:split-sequence #\: (second split))))
-          :salt (third split)
-          :hash (fourth split))))
+         (parameters (and (second split)
+                          (split-sequence:split-sequence #\: (second split))))
+         (digest (and (= (length split) 4)
+                      (= (length parameters) 2)
+                      ;; Not INTERN: a hash is data, and symbols stay forever.
+                      (find (concatenate 'string function "-" (first parameters))
+                            +known-digests+
+                            :test #'string-equal)))
+         (iterations (and digest
+                          (ignore-errors (parse-integer (second parameters)))))
+         (salt (and digest
+                    (plusp (length (third split)))
+                    (ignore-errors (ironclad:hex-string-to-byte-array (third split))))))
+    (when (and iterations (plusp iterations) salt (plusp (length (fourth split))))
+      (list :digest digest
+            :iterations iterations
+            :salt salt
+            :hash (fourth split)))))
 
 (defun check-password (pass password-hash)
   "Verify that PASS hashes to PASSWORD-HASH. Extracts the parameters (Salt,
 algorithm, number of iterations) in PASSWORD-HASH, so you don't have to pass
-anything else."
+anything else. Return NIL if PASSWORD-HASH isn't a hash that HASH made."
   (declare (type string pass password-hash))
   (let ((parsed (parse-password-hash password-hash)))
-    (constant-string= password-hash
-                      (hash pass
-                            :type (getf parsed :digest)
-                            :salt (ironclad:hex-string-to-byte-array (getf parsed :salt))
-                            :iterations (getf parsed :iterations)))))
+    (and parsed
+         (constant-string= password-hash
+                           (hash pass
+                                 :type (getf parsed :digest)
+                                 :salt (getf parsed :salt)
+                                 :iterations (getf parsed :iterations))))))
